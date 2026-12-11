@@ -28,6 +28,7 @@ pub mod cell;
 pub mod chunk;
 pub mod chunk_codec;
 pub mod combat;
+pub mod dense;
 pub mod electricity;
 pub mod enemy;
 pub mod events;
