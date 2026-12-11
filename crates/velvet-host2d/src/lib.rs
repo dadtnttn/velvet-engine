@@ -38,7 +38,7 @@ mod window;
 use std::path::PathBuf;
 
 pub use headless::Headless;
-pub use input::{Button, Input, InputEvent, KeyCode};
+pub use input::{Button, Input, InputEvent, KeyCode, TouchPhase};
 pub use velvet_canvas;
 pub use velvet_platform;
 pub use velvet_stage;
@@ -91,6 +91,9 @@ pub struct HostConfig {
     /// horizontal swipe as `InputEvent::Swipe`) instead of turning touch start straight into a
     /// mouse press. Useful for games where a tap, a long press and a swipe do different things.
     pub touch_gestures: bool,
+    /// A canvas smaller than the picture is scaled with hard pixel edges (nearest) instead of smoothly: for pixel-art
+    /// games drawn at a low resolution (`native` false and a small logical size).
+    pub pixelated: bool,
 }
 
 impl HostConfig {
@@ -115,6 +118,7 @@ impl HostConfig {
             frugal: false,
             fill_near_shape: 0.0,
             touch_gestures: false,
+            pixelated: false,
         }
     }
 

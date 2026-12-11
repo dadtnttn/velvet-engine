@@ -326,6 +326,20 @@ impl<G: Game2D> App<G> {
     ) -> bool {
         match event {
             WindowEvent::Touch(touch) => {
+                // Every finger by itself, for games with a stick and buttons.
+                if let Some(v) = self.running.as_ref().and_then(|r| r.viewport) {
+                    let (lx, ly) = v.to_logical_clamped(touch.location.x, touch.location.y);
+                    let phase = match touch.phase {
+                        TouchPhase::Started => crate::input::TouchPhase::Start,
+                        TouchPhase::Moved => crate::input::TouchPhase::Move,
+                        TouchPhase::Ended | TouchPhase::Cancelled => crate::input::TouchPhase::End,
+                    };
+                    self.input.push(InputEvent::Touch {
+                        id: touch.id,
+                        phase,
+                        at: Point::new(lx, ly),
+                    });
+                }
                 if self.config.touch_gestures {
                     let actions = self.mobile.gestures.handle_at(touch, Instant::now());
                     for action in actions {

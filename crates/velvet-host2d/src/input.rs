@@ -14,6 +14,15 @@ pub enum Button {
     Middle,
 }
 
+/// What a finger did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TouchPhase {
+    Start,
+    Move,
+    /// Lifted, or cancelled by the system.
+    End,
+}
+
 /// One thing the player did.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InputEvent {
@@ -37,6 +46,13 @@ pub enum InputEvent {
     Swipe {
         dx: f32,
         dy: f32,
+    },
+    /// One finger of a touch screen, by itself (every finger, not only the first one that is also the pointer): a
+    /// game with a stick and buttons reads these. `at` is held to the picture's edge.
+    Touch {
+        id: u64,
+        phase: TouchPhase,
+        at: Point,
     },
     KeyDown(KeyCode),
     KeyUp(KeyCode),
@@ -123,7 +139,10 @@ impl Input {
             InputEvent::KeyUp(k) => {
                 self.keys.remove(k);
             }
-            InputEvent::Wheel(_) | InputEvent::Swipe { .. } | InputEvent::Text(_) => {}
+            InputEvent::Wheel(_)
+            | InputEvent::Swipe { .. }
+            | InputEvent::Text(_)
+            | InputEvent::Touch { .. } => {}
         }
         self.events.push(event);
     }

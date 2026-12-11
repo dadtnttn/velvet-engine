@@ -232,7 +232,9 @@ impl<G: Game2D> App<G> {
                 self.config.overlay.then_some(&self.canvas),
                 &viewport,
             ),
-            None => running.presenter.present(&self.canvas, &viewport),
+            None => running
+                .presenter
+                .present(&self.canvas, &viewport, self.config.pixelated),
         };
         if let Err(e) = shown {
             eprintln!("[velvet-host2d] frame not shown: {e}");
@@ -924,7 +926,12 @@ impl Presenter {
         self.source.as_ref().expect("made above")
     }
 
-    fn present(&mut self, canvas: &Canvas, viewport: &Viewport) -> Result<(), String> {
+    fn present(
+        &mut self,
+        canvas: &Canvas,
+        viewport: &Viewport,
+        pixelated: bool,
+    ) -> Result<(), String> {
         let size = (canvas.pixel_width(), canvas.pixel_height());
         self.source(size);
         let source = self.source.as_ref().expect("made above");
@@ -977,7 +984,7 @@ impl Presenter {
                 occlusion_query_set: None,
             });
             // A canvas the picture's own size is copied as it is; another size is scaled smoothly.
-            let same = size == (viewport.width, viewport.height);
+            let same = pixelated || size == (viewport.width, viewport.height);
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, if same { &source.exact } else { &source.smooth }, &[]);
             pass.set_viewport(
