@@ -15,8 +15,10 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::Fullscreen;
+use winit::window::{CursorIcon, CustomCursor, Icon, ResizeDirection};
 use winit::window::{Window, WindowId};
 
+use crate::chrome::{self, ChromeButton, ChromeState};
 use crate::input::{Button, Input, InputEvent};
 use crate::viewport::Viewport;
 use crate::{Game2D, HostConfig};
@@ -92,9 +94,211 @@ struct Running {
     focused: bool,
     /// Whether the system's arrow is shown (the game hides it while it draws its own).
     pointer_shown: bool,
+    /// The window's own title strip (`HostConfig::chrome_height`).
+    chrome: ChromeRun,
+    /// The game's own pointer, made from its picture (None: the system's arrow), and the edge being pointed at to
+    /// resize the window (its pointer shown instead).
+    pointer: Option<CustomCursor>,
+    resize_edge: Option<ResizeDirection>,
+    /// The strip's close button was let go on: the window closes at the next frame.
+    close: bool,
+}
+
+/// The window's own title strip as the pointer finds it.
+#[derive(Default)]
+struct ChromeRun {
+    /// Its height in window pixels now (0: none, in fullscreen or for a game with the system's frame).
+    pixels: u32,
+    hover: Option<ChromeButton>,
+    pressed: Option<ChromeButton>,
+    /// The pointer is on the strip.
+    over: bool,
+    /// When its dragging part was last pressed (two quick presses maximise or restore the window).
+    last_press: Option<Instant>,
+    /// The state it was last painted in (None: to be painted).
+    painted: Option<ChromeState>,
+}
+
+/// The window's edge, in logical pixels, that resizes a window with its own strip.
+const RESIZE_BAND: f64 = 6.0;
+/// Two presses on the strip within this long maximise or restore the window.
+const DOUBLE_PRESS: f64 = 0.45;
+
+impl Running {
+    /// Follows the pointer over the window's own strip and its edges: true while it is on them (off the picture).
+    fn chrome_pointer(&mut self, x: f64, y: f64, button_width: f32) -> bool {
+        if self.chrome.pixels == 0 {
+            return false;
+        }
+        let scale = self.window.scale_factor();
+        let (width, height) = self.window_size;
+        // The edges resize a window that does not fill the screen.
+        let edge = if self.window.is_maximized() {
+            None
+        } else {
+            chrome::edge_at(
+                x,
+                y,
+                f64::from(width),
+                f64::from(height),
+                RESIZE_BAND * scale,
+            )
+        };
+        if edge != self.resize_edge {
+            self.resize_edge = edge;
+            self.apply_pointer();
+        }
+        let over = y >= 0.0 && y < f64::from(self.chrome.pixels);
+        self.chrome.over = over;
+        self.chrome.hover = if over && edge.is_none() {
+            let strip = ChromeState {
+                width: (f64::from(width) / scale) as f32,
+                height: 0.0,
+                pixel_width: width,
+                pixel_height: self.chrome.pixels,
+                button_width,
+                hover: None,
+                pressed: None,
+                maximized: false,
+                focused: true,
+            };
+            strip.button_at((x / scale) as f32)
+        } else {
+            None
+        };
+        over || edge.is_some()
+    }
+
+    /// The left button on the strip or an edge: true if they take it (the game does not hear it).
+    fn chrome_button(&mut self, state: ElementState) -> bool {
+        if self.chrome.pixels == 0 {
+            return false;
+        }
+        match state {
+            ElementState::Pressed => {
+                if let Some(edge) = self.resize_edge {
+                    let _ = self.window.drag_resize_window(edge);
+                    return true;
+                }
+                if !self.chrome.over {
+                    return false;
+                }
+                if let Some(button) = self.chrome.hover {
+                    self.chrome.pressed = Some(button);
+                    return true;
+                }
+                let now = Instant::now();
+                let twice = self
+                    .chrome
+                    .last_press
+                    .is_some_and(|t| now.duration_since(t).as_secs_f64() < DOUBLE_PRESS);
+                if twice {
+                    self.chrome.last_press = None;
+                    self.window.set_maximized(!self.window.is_maximized());
+                } else {
+                    self.chrome.last_press = Some(now);
+                    let _ = self.window.drag_window();
+                }
+                true
+            }
+            ElementState::Released => {
+                let Some(button) = self.chrome.pressed.take() else {
+                    return false;
+                };
+                if self.chrome.hover == Some(button) {
+                    match button {
+                        ChromeButton::Minimize => self.window.set_minimized(true),
+                        ChromeButton::Maximize => {
+                            self.window.set_maximized(!self.window.is_maximized())
+                        }
+                        ChromeButton::Close => self.close = true,
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    /// Shows the pointer that belongs where it is: a resizing arrow on an edge, else the game's own (or the arrow).
+    fn apply_pointer(&self) {
+        match (self.resize_edge, &self.pointer) {
+            (Some(edge), _) => self.window.set_cursor(chrome::resize_icon(edge)),
+            (None, Some(own)) => self.window.set_cursor(own.clone()),
+            (None, None) => self.window.set_cursor(CursorIcon::Default),
+        }
+    }
 }
 
 impl<G: Game2D> App<G> {
+    /// The game's dress for its window: its pointer, its icon, and its own title strip painted again when it changed.
+    /// True if the strip's close button closes the window.
+    fn dress(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if cfg!(target_os = "android") {
+            return false;
+        }
+        let Some(running) = self.running.as_mut() else {
+            return false;
+        };
+        let scale = running.window.scale_factor();
+        if let Some(request) = self.game.take_pointer_request(scale) {
+            running.pointer = request.and_then(|p| {
+                let size = |v: u32| u16::try_from(v).ok();
+                let source = CustomCursor::from_rgba(
+                    p.picture.rgba,
+                    size(p.picture.width)?,
+                    size(p.picture.height)?,
+                    size(p.hot_x)?,
+                    size(p.hot_y)?,
+                );
+                match source {
+                    Ok(source) => Some(event_loop.create_custom_cursor(source)),
+                    Err(e) => {
+                        eprintln!("[velvet-host2d] the pointer's picture: {e}");
+                        None
+                    }
+                }
+            });
+            running.apply_pointer();
+        }
+        if let Some(icon) = self.game.take_icon_request() {
+            match Icon::from_rgba(icon.rgba, icon.width, icon.height) {
+                Ok(icon) => {
+                    #[cfg(target_os = "windows")]
+                    {
+                        use winit::platform::windows::WindowExtWindows;
+                        running.window.set_taskbar_icon(Some(icon.clone()));
+                    }
+                    running.window.set_window_icon(Some(icon));
+                }
+                Err(e) => eprintln!("[velvet-host2d] the icon's picture: {e}"),
+            }
+        }
+        if running.chrome.pixels > 0 {
+            let (width, _) = running.window_size;
+            let state = ChromeState {
+                width: (f64::from(width) / scale) as f32,
+                height: self.config.chrome_height,
+                pixel_width: width,
+                pixel_height: running.chrome.pixels,
+                button_width: self.config.chrome_button_width,
+                hover: running.chrome.hover,
+                pressed: running.chrome.pressed,
+                maximized: running.window.is_maximized(),
+                focused: running.focused,
+            };
+            let stale = self.game.chrome_stale();
+            if stale || running.chrome.painted != Some(state) {
+                let canvas = self
+                    .game
+                    .paint_chrome(&state)
+                    .unwrap_or_else(|| chrome::paint_default(&state));
+                running.presenter.upload_chrome(&canvas);
+                running.chrome.painted = Some(state);
+            }
+        }
+        running.close
+    }
+
     /// The window has a new size: a new letterbox, and the canvas follows the picture's pixels.
     fn resized(&mut self, width: u32, height: u32) {
         let Some(running) = self.running.as_mut() else {
@@ -121,6 +325,26 @@ impl<G: Game2D> App<G> {
         let insets = velvet_platform::screen::safe_area();
         running.safe_area = insets;
         let (sx, sy, sw, sh) = insets.safe_rect(width, height);
+        // A window with its own title strip keeps it above the picture (not in fullscreen).
+        let strip = if cfg!(target_os = "android")
+            || self.config.chrome_height <= 0.0
+            || running.window.fullscreen().is_some()
+        {
+            0
+        } else {
+            ((f64::from(self.config.chrome_height) * running.window.scale_factor()).round() as u32)
+                .min(sh / 2)
+        };
+        if strip != running.chrome.pixels {
+            running.chrome.pixels = strip;
+            running.chrome.painted = None;
+        }
+        if strip == 0 && running.resize_edge.take().is_some() {
+            running.apply_pointer();
+        }
+        running.presenter.chrome_rect =
+            (strip > 0).then_some([0.0, 0.0, width as f32, strip as f32]);
+        let (sy, sh) = (sy + strip, sh - strip);
         // The logical size follows the safe area's shape as far as the game allows.
         let (lw, lh) = self.config.logical_for(sw, sh);
         running.viewport = Viewport::letterbox_in(sx, sy, sw, sh, lw, lh)
@@ -196,6 +420,10 @@ impl<G: Game2D> App<G> {
             return;
         };
         self.sync_canvas(viewport);
+        if self.dress(event_loop) {
+            event_loop.exit();
+            return;
+        }
         let Some(running) = self.running.as_mut() else {
             return;
         };
@@ -282,6 +510,14 @@ impl<G: Game2D> App<G> {
             return;
         };
         running.cursor = Some((x, y));
+        // The window's own strip and edges, first (they keep working in a window that is not the one in use).
+        if running.chrome_pointer(x, y, self.config.chrome_button_width) {
+            if running.on_picture {
+                running.on_picture = false;
+                self.input.push(InputEvent::PointerLeft);
+            }
+            return;
+        }
         if !running.focused {
             return;
         }
@@ -306,9 +542,14 @@ impl<G: Game2D> App<G> {
             MouseButton::Middle => Button::Middle,
             _ => return,
         };
-        let Some(running) = self.running.as_ref() else {
+        let Some(running) = self.running.as_mut() else {
             return;
         };
+        // The strip and the edges take the left button (a release still reaches the game if it holds the button).
+        if button == Button::Left && running.chrome_button(state) && !self.input.button_down(button)
+        {
+            return;
+        }
         let (Some(viewport), Some((x, y))) = (running.viewport, running.cursor) else {
             return;
         };
@@ -378,15 +619,24 @@ impl<G: Game2D> ApplicationHandler for App<G> {
             self.resume();
             return;
         }
+        // A title strip of the game's own comes on top of the size asked for: the picture keeps its shape.
+        let strip = if cfg!(target_os = "android") {
+            0.0
+        } else {
+            f64::from(self.config.chrome_height.max(0.0))
+        };
+        let scale = event_loop
+            .primary_monitor()
+            .map_or(1.0, |m| m.scale_factor());
         let mut attributes = Window::default_attributes()
             .with_title(self.config.title.clone())
             .with_inner_size(PhysicalSize::new(
                 self.config.window_width,
-                self.config.window_height,
+                self.config.window_height + (strip * scale).round() as u32,
             ))
             .with_min_inner_size(LogicalSize::new(
-                self.config.min_width,
-                self.config.min_height,
+                f64::from(self.config.min_width),
+                f64::from(self.config.min_height) + strip,
             ))
             .with_maximized(self.config.maximized);
         if !cfg!(target_os = "android") {
@@ -395,6 +645,15 @@ impl<G: Game2D> ApplicationHandler for App<G> {
                     .fullscreen
                     .then_some(Fullscreen::Borderless(None)),
             );
+            // A game with its own title strip goes without the system's frame (keeping its shadow on Windows).
+            if self.config.chrome_height > 0.0 {
+                attributes = attributes.with_decorations(false);
+                #[cfg(target_os = "windows")]
+                {
+                    use winit::platform::windows::WindowAttributesExtWindows;
+                    attributes = attributes.with_undecorated_shadow(true);
+                }
+            }
         }
         let window = match event_loop.create_window(attributes) {
             Ok(w) => Arc::new(w),
@@ -428,6 +687,10 @@ impl<G: Game2D> ApplicationHandler for App<G> {
             on_picture: false,
             focused: true,
             pointer_shown: true,
+            chrome: ChromeRun::default(),
+            pointer: None,
+            resize_edge: None,
+            close: false,
         });
         self.mobile.set_scale_factor(scale_factor);
         self.started();
@@ -466,6 +729,9 @@ impl<G: Game2D> ApplicationHandler for App<G> {
             WindowEvent::CursorLeft { .. } => {
                 if let Some(running) = self.running.as_mut() {
                     running.cursor = None;
+                    running.chrome.over = false;
+                    running.chrome.hover = None;
+                    running.resize_edge = None;
                     if running.on_picture {
                         running.on_picture = false;
                         self.input.push(InputEvent::PointerLeft);
@@ -628,6 +894,9 @@ struct Presenter {
     stage_samples: u32,
     /// See [`crate::HostConfig::frugal`].
     frugal: bool,
+    /// The window's own title strip, as last painted, and where it goes in the window (None: no strip).
+    chrome: Option<Source>,
+    chrome_rect: Option<[f32; 4]>,
 }
 
 /// Offscreen sRGB target for a stage before blitting to the window surface.
@@ -838,6 +1107,8 @@ impl Presenter {
             stage_target: None,
             stage_samples,
             frugal,
+            chrome: None,
+            chrome_rect: None,
         })
     }
 
@@ -881,47 +1152,108 @@ impl Presenter {
     /// The texture for a canvas of a size, made again when the size changes.
     fn source(&mut self, size: (u32, u32)) -> &Source {
         if self.source.as_ref().map(|s| s.size) != Some(size) {
-            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("velvet-host2d-canvas"),
-                size: wgpu::Extent3d {
-                    width: size.0,
-                    height: size.1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&Default::default());
-            let bind = |sampler: &wgpu::Sampler| {
-                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("velvet-host2d"),
-                    layout: &self.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(sampler),
-                        },
-                    ],
-                })
-            };
-            let smooth = bind(&self.linear);
-            let exact = bind(&self.nearest);
-            self.source = Some(Source {
-                texture,
-                smooth,
-                exact,
-                size,
-            });
+            self.source = Some(self.canvas_texture(size, "velvet-host2d-canvas"));
         }
         self.source.as_ref().expect("made above")
+    }
+
+    /// A texture for a canvas of `size` pixels, with its bindings with each sampler.
+    fn canvas_texture(&self, size: (u32, u32), label: &str) -> Source {
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let bind = |sampler: &wgpu::Sampler| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                ],
+            })
+        };
+        let smooth = bind(&self.linear);
+        let exact = bind(&self.nearest);
+        Source {
+            texture,
+            smooth,
+            exact,
+            size,
+        }
+    }
+
+    /// The window's own title strip, painted anew: sent to the graphics card once, drawn every frame.
+    fn upload_chrome(&mut self, canvas: &Canvas) {
+        let size = (canvas.pixel_width().max(1), canvas.pixel_height().max(1));
+        if self.chrome.as_ref().map(|s| s.size) != Some(size) {
+            self.chrome = Some(self.canvas_texture(size, "velvet-host2d-chrome"));
+        }
+        let Some(chrome) = self.chrome.as_ref() else {
+            return;
+        };
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &chrome.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            canvas.pixels(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size.0 * 4),
+                rows_per_image: Some(size.1),
+            },
+            wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Draws the window's own title strip over the frame, at its place above the picture.
+    fn draw_chrome(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+        let (Some(rect), Some(chrome)) = (self.chrome_rect, self.chrome.as_ref()) else {
+            return;
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("velvet-host2d chrome"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        let same = chrome.size == (rect[2] as u32, rect[3] as u32);
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, if same { &chrome.exact } else { &chrome.smooth }, &[]);
+        pass.set_viewport(rect[0], rect[1], rect[2], rect[3], 0.0, 1.0);
+        pass.draw(0..3, 0..1);
     }
 
     fn present(&mut self, canvas: &Canvas, viewport: &Viewport) -> Result<(), String> {
@@ -990,6 +1322,7 @@ impl Presenter {
             );
             pass.draw(0..3, 0..1);
         }
+        self.draw_chrome(&mut encoder, &view);
         self.queue.submit(Some(encoder.finish()));
         frame.present();
         // The upload's staging memory is freed now rather than when the next frame comes.
@@ -1188,6 +1521,7 @@ impl Presenter {
             }
         }
         drop(renderer);
+        self.draw_chrome(&mut encoder, &view);
         self.queue.submit(Some(encoder.finish()));
         frame.present();
         let _ = self.device.poll(wgpu::Maintain::Poll);
