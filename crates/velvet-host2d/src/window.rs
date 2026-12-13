@@ -726,12 +726,22 @@ impl<G: Game2D> ApplicationHandler for App<G> {
                     }
                 }
             }
+            WindowEvent::CursorEntered { .. } => {
+                // Back in the window: it shows the pointer that belongs where it is (the next move refines it).
+                if let Some(running) = self.running.as_ref() {
+                    running.apply_pointer();
+                }
+            }
             WindowEvent::CursorLeft { .. } => {
                 if let Some(running) = self.running.as_mut() {
                     running.cursor = None;
                     running.chrome.over = false;
                     running.chrome.hover = None;
-                    running.resize_edge = None;
+                    // The resizing arrow goes with the edge it was shown for. Left set, it stayed on inside the window
+                    // when the pointer came back: the next move found no edge, saw no change and put nothing back.
+                    if running.resize_edge.take().is_some() {
+                        running.apply_pointer();
+                    }
                     if running.on_picture {
                         running.on_picture = false;
                         self.input.push(InputEvent::PointerLeft);
