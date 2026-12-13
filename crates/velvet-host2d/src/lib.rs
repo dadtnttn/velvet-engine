@@ -12,6 +12,10 @@
 //! - saves a **screenshot** of the canvas with F12 (into `captures_dir`);
 //! - shows a game's **2.5D stage** ([`velvet_stage::Stage`]: painted cards in 3D, composited on the graphics card)
 //!   when [`Game2D::stage`] gives one, with the canvas over it only if [`HostConfig::overlay`] says so;
+//! - lets a game **dress its window**: its own mouse pointer ([`Game2D::take_pointer_request`]), its own icon on the
+//!   window and its taskbar button ([`Game2D::take_icon_request`]), and its own title strip in place of the system's
+//!   frame ([`HostConfig::chrome_height`], [`Game2D::paint_chrome`]), whose buttons, dragging and resizing the host
+//!   keeps working;
 //! - and runs the same game **without a window** ([`Headless`]) for tests, bots and captures.
 //!
 //! It also runs on **Android** through `velvet-platform` (see `docs/platforms/ANDROID.md`): the first finger is the
@@ -30,6 +34,7 @@
 //! velvet_host2d::run(HostConfig::new("Hello"), Hello).unwrap();
 //! ```
 
+mod chrome;
 mod headless;
 mod input;
 mod viewport;
@@ -37,6 +42,9 @@ mod window;
 
 use std::path::PathBuf;
 
+pub use chrome::{
+    glyph as chrome_glyph, paint_default as chrome_default, ChromeButton, ChromeState,
+};
 pub use headless::Headless;
 pub use input::{Button, Input, InputEvent, KeyCode};
 pub use velvet_canvas;
@@ -91,6 +99,47 @@ pub struct HostConfig {
     /// horizontal swipe as `InputEvent::Swipe`) instead of turning touch start straight into a
     /// mouse press. Useful for games where a tap, a long press and a swipe do different things.
     pub touch_gestures: bool,
+    /// The height (logical) of the window's own title strip, painted by the game ([`Game2D::paint_chrome`]) in place
+    /// of the system's frame, above the picture; 0 keeps the system's frame. On computers, and not in fullscreen.
+    pub chrome_height: f32,
+    /// The width (logical) of each of the strip's three buttons.
+    pub chrome_button_width: f32,
+}
+
+/// A picture handed to the system (a window's icon, a mouse pointer): straight (not premultiplied) RGBA, row by row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemPicture {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl SystemPicture {
+    /// A canvas's pixels, its premultiplied colours made straight.
+    pub fn from_canvas(canvas: &Canvas) -> SystemPicture {
+        let mut rgba = canvas.pixels().to_vec();
+        for px in rgba.as_chunks_mut::<4>().0 {
+            let a = u32::from(px[3]);
+            if a > 0 && a < 255 {
+                for c in &mut px[..3] {
+                    *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
+        SystemPicture {
+            rgba,
+            width: canvas.pixel_width(),
+            height: canvas.pixel_height(),
+        }
+    }
+}
+
+/// A game's own mouse pointer: its picture, and the pixel of it that points.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PointerPicture {
+    pub picture: SystemPicture,
+    pub hot_x: u32,
+    pub hot_y: u32,
 }
 
 impl HostConfig {
@@ -115,6 +164,8 @@ impl HostConfig {
             frugal: false,
             fill_near_shape: 0.0,
             touch_gestures: false,
+            chrome_height: 0.0,
+            chrome_button_width: 46.0,
         }
     }
 
@@ -224,6 +275,30 @@ pub trait Game2D {
 
     /// The window went fullscreen or back to a window (by F11 or Alt+Enter, or as the game asked).
     fn fullscreen_changed(&mut self, _fullscreen: bool) {}
+
+    /// The mouse pointer the game wants over its window, asked every frame with the system's scale (a pointer painted
+    /// at it looks the same size at any scale): `Some(Some(..))` its own picture, `Some(None)` the system's arrow,
+    /// None no change. On computers.
+    fn take_pointer_request(&mut self, _scale: f64) -> Option<Option<PointerPicture>> {
+        None
+    }
+
+    /// A new icon for the window and its taskbar button, asked every frame; None leaves it as it is.
+    fn take_icon_request(&mut self) -> Option<SystemPicture> {
+        None
+    }
+
+    /// Paints the window's own title strip ([`HostConfig::chrome_height`]) as `state` says (a blank canvas of its
+    /// size: [`ChromeState::canvas`]), asked when the state changes or [`Game2D::chrome_stale`] says so. None leaves
+    /// it to the host's plain strip.
+    fn paint_chrome(&mut self, _state: &ChromeState) -> Option<Canvas> {
+        None
+    }
+
+    /// True once after the game's strip changed its look (another theme put on): the host has it painted again.
+    fn chrome_stale(&mut self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
